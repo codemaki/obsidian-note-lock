@@ -1,145 +1,225 @@
-import { App, MarkdownView, Notice, Plugin, TFile } from "obsidian";
-import { execSync } from "child_process";
-import { statSync } from "fs";
+import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { chmodSync, statSync } from "fs";
 
-function getFilePath(app: App): string | null {
-  const view = app.workspace.getActiveViewOfType(MarkdownView);
-  if (!view || !view.file) return null;
-  const vaultPath = (app.vault.adapter as any).basePath as string;
-  return `${vaultPath}/${view.file.path}`;
+const OWNER_WRITE = 0o200;
+const ALL_WRITE = 0o222;
+const PERMISSION_BITS = 0o7777;
+
+// Undocumented Obsidian API: rewrites links in every note listed in `updates`
+// after a file or heading is renamed.
+type UpdateInternalLinks = (updates: { keys(): Iterable<string> }) => Promise<void>;
+
+function getMode(filePath: string): number {
+  return statSync(filePath).mode & PERMISSION_BITS;
 }
 
 function isLocked(filePath: string): boolean {
   try {
-    const mode = statSync(filePath).mode;
-    // Locked if user write bit (0o200) is unset
-    return (mode & 0o200) === 0;
+    return (getMode(filePath) & OWNER_WRITE) === 0;
   } catch {
     return false;
   }
 }
 
+// chmod goes through fs rather than a shell: note names may contain
+// characters such as $(...) or backticks that a shell would execute.
 function lockFile(filePath: string): void {
-  execSync(`chmod a-w "${filePath}"`);
+  chmodSync(filePath, getMode(filePath) & ~ALL_WRITE);
 }
 
 function unlockFile(filePath: string): void {
-  execSync(`chmod u+w "${filePath}"`);
+  chmodSync(filePath, getMode(filePath) | OWNER_WRITE);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 export default class NoteLockPlugin extends Plugin {
   private statusBarItem: HTMLElement;
+  private toggling = false;
+  private switchingViews = new WeakSet<MarkdownView>();
 
   async onload() {
     if (process.platform !== "darwin") {
-      new Notice("Note Lock: This plugin requires macOS.");
+      new Notice("Note Lock: macOS에서만 사용할 수 있습니다.");
       return;
     }
 
-    // Status bar item
     this.statusBarItem = this.addStatusBarItem();
     this.statusBarItem.addClass("obsidian-note-lock-status-bar");
-    this.statusBarItem.setText("🔓 Unlocked");
-    this.statusBarItem.addEventListener("click", () => this.toggleLock());
+    this.registerDomEvent(this.statusBarItem, "click", () => void this.toggleLock());
 
-    // Command
     this.addCommand({
       id: "toggle-obsidian-note-lock",
       name: "Toggle note lock",
-      callback: () => this.toggleLock(),
+      callback: () => void this.toggleLock(),
     });
 
-    // Update status bar when active leaf changes
-    this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => {
-        this.updateStatusBar();
-      })
-    );
+    const refresh = () => {
+      this.updateStatusBar();
+      this.enforceReadingView();
+    };
+    this.registerEvent(this.app.workspace.on("active-leaf-change", refresh));
+    this.registerEvent(this.app.workspace.on("layout-change", refresh));
+    this.app.workspace.onLayoutReady(refresh);
 
-    // Block switching to editing mode when the file is locked
-    this.registerEvent(
-      this.app.workspace.on("layout-change", () => {
-        this.enforceReadingView();
-      })
-    );
-
-    this.updateStatusBar();
+    this.patchLinkUpdates();
   }
 
-  private toggleLock(): void {
-    const filePath = getFilePath(this.app);
-    if (!filePath) {
-      new Notice("Note Lock: No active note.");
+  private getFullPath(vaultPath: string): string | null {
+    const { adapter } = this.app.vault;
+    return adapter instanceof FileSystemAdapter ? adapter.getFullPath(vaultPath) : null;
+  }
+
+  private getActiveFilePath(): string | null {
+    const file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file;
+    return file ? this.getFullPath(file.path) : null;
+  }
+
+  private getMarkdownViews(): MarkdownView[] {
+    return this.app.workspace
+      .getLeavesOfType("markdown")
+      .map((leaf) => leaf.view)
+      .filter((view): view is MarkdownView => view instanceof MarkdownView);
+  }
+
+  private async toggleLock(): Promise<void> {
+    if (this.toggling) return;
+
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = view?.file;
+    const filePath = file ? this.getFullPath(file.path) : null;
+    if (!view || !file || !filePath) {
+      new Notice("Note Lock: 열려 있는 노트가 없습니다.");
       return;
     }
 
+    this.toggling = true;
     try {
-      const locked = isLocked(filePath);
-      if (locked) {
+      if (isLocked(filePath)) {
         unlockFile(filePath);
-        new Notice("🔓 Note unlocked.");
-        this.setEditingView();
+        new Notice("🔓 노트 잠금을 해제했습니다.");
+        await this.setViewMode(view, "source");
       } else {
+        // Must happen before chmod: once locked, unsaved edits cannot be written.
+        await this.saveAndShowReadingView(file);
         lockFile(filePath);
-        new Notice("🔒 Note locked.");
-        this.setReadingView();
+        new Notice("🔒 노트를 잠갔습니다.");
       }
+    } catch (err) {
+      new Notice(`Note Lock: 오류 — ${errorMessage(err)}`);
+    } finally {
+      this.toggling = false;
       this.updateStatusBar();
-    } catch (err: any) {
-      new Notice(`Note Lock: Error — ${err.message}`);
     }
+  }
+
+  private async saveAndShowReadingView(file: TFile): Promise<void> {
+    for (const view of this.getMarkdownViews()) {
+      if (view.file !== file) continue;
+      await this.setViewMode(view, "preview");
+      await view.save();
+    }
+  }
+
+  private async setViewMode(view: MarkdownView, mode: "source" | "preview"): Promise<void> {
+    if (view.getMode() === mode) return;
+    await view.setState({ ...view.getState(), mode }, { history: false });
   }
 
   private updateStatusBar(): void {
-    const filePath = getFilePath(this.app);
-    if (!filePath) {
-      this.statusBarItem.setText("");
-      this.statusBarItem.removeClass("is-locked", "is-unlocked");
+    const filePath = this.getActiveFilePath();
+    const locked = filePath !== null && isLocked(filePath);
+
+    this.statusBarItem.toggle(filePath !== null);
+    this.statusBarItem.setText(locked ? "🔒 Locked" : "🔓 Unlocked");
+    this.statusBarItem.toggleClass("is-locked", locked);
+    this.statusBarItem.toggleClass("is-unlocked", !locked);
+  }
+
+  // Keeps every pane showing a locked note out of editing mode
+  private enforceReadingView(): void {
+    for (const view of this.getMarkdownViews()) {
+      if (!view.file || view.getMode() === "preview" || this.switchingViews.has(view)) continue;
+
+      const filePath = this.getFullPath(view.file.path);
+      if (!filePath || !isLocked(filePath)) continue;
+
+      this.switchingViews.add(view);
+      new Notice("🔒 이 노트는 잠겨 있습니다. 먼저 잠금을 해제하세요.");
+      this.setViewMode(view, "preview")
+        .catch((err) => new Notice(`Note Lock: 오류 — ${errorMessage(err)}`))
+        .finally(() => this.switchingViews.delete(view));
+    }
+  }
+
+  // Obsidian rewrites links one note at a time and stops at the first write
+  // error, so a single locked note would also leave unlocked notes with broken
+  // links. Unlock the affected notes just while Obsidian rewrites their links.
+  private patchLinkUpdates(): void {
+    const cache = this.app.metadataCache as unknown as {
+      updateInternalLinks?: UpdateInternalLinks;
+    };
+    const original = cache.updateInternalLinks;
+    if (typeof original !== "function") {
+      console.warn("Note Lock: updateInternalLinks not found; links in locked notes will not be updated.");
       return;
     }
 
-    try {
-      const locked = isLocked(filePath);
-      if (locked) {
-        this.statusBarItem.setText("🔒 Locked");
-        this.statusBarItem.removeClass("is-unlocked");
-        this.statusBarItem.addClass("is-locked");
-      } else {
-        this.statusBarItem.setText("🔓 Unlocked");
-        this.statusBarItem.removeClass("is-locked");
-        this.statusBarItem.addClass("is-unlocked");
+    const wasOwnProperty = Object.prototype.hasOwnProperty.call(cache, "updateInternalLinks");
+    let active = true;
+    // Runs are serialized so that one cannot re-lock a note another is writing.
+    let queue: Promise<unknown> = Promise.resolve();
+
+    const patched: UpdateInternalLinks = (updates) => {
+      const run = async () => {
+        if (!active) return original.call(cache, updates);
+        const relock = this.unlockTemporarily(Array.from(updates.keys()));
+        try {
+          await original.call(cache, updates);
+        } finally {
+          relock();
+        }
+      };
+      const result = queue.then(run, run);
+      queue = result;
+      return result;
+    };
+
+    cache.updateInternalLinks = patched;
+    this.register(() => {
+      active = false;
+      // If another plugin patched on top of us, stay as a pass-through.
+      if (cache.updateInternalLinks !== patched) return;
+      if (wasOwnProperty) cache.updateInternalLinks = original;
+      else delete cache.updateInternalLinks;
+    });
+  }
+
+  private unlockTemporarily(vaultPaths: string[]): () => void {
+    const originalModes = new Map<string, number>();
+
+    for (const vaultPath of vaultPaths) {
+      const filePath = this.getFullPath(vaultPath);
+      if (!filePath || !isLocked(filePath)) continue;
+      try {
+        const mode = getMode(filePath);
+        unlockFile(filePath);
+        originalModes.set(filePath, mode);
+      } catch (err) {
+        new Notice(`Note Lock: 링크 갱신을 위해 잠금을 풀지 못했습니다 (${vaultPath}) — ${errorMessage(err)}`);
       }
-    } catch {
-      this.statusBarItem.setText("");
     }
-  }
 
-  // Called on every layout-change to block editing mode on locked files
-  private enforceReadingView(): void {
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (!view || !view.file) return;
-    if (view.getMode() === "preview") return;
-
-    const vaultPath = (this.app.vault.adapter as any).basePath as string;
-    const filePath = `${vaultPath}/${view.file.path}`;
-
-    if (isLocked(filePath)) {
-      view.setState({ ...view.getState(), mode: "preview" }, { history: false });
-      new Notice("🔒 이 노트는 잠겨 있습니다. 먼저 잠금을 해제하세요.");
-    }
-  }
-
-  private setReadingView(): void {
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (view && view.getMode() !== "preview") {
-      view.setState({ ...view.getState(), mode: "preview" }, { history: false });
-    }
-  }
-
-  private setEditingView(): void {
-    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-    if (view && view.getMode() !== "source") {
-      view.setState({ ...view.getState(), mode: "source" }, { history: false });
-    }
+    return () => {
+      for (const [filePath, mode] of originalModes) {
+        try {
+          chmodSync(filePath, mode);
+        } catch (err) {
+          new Notice(`Note Lock: 다시 잠그지 못했습니다 — ${errorMessage(err)}`, 0);
+        }
+      }
+    };
   }
 }

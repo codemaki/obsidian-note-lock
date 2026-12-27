@@ -3,7 +3,7 @@
   "name": "Note Lock",
   "version": "1.0.0",
   "minAppVersion": "1.0.0",
-  "description": "Lock/unlock notes at OS level using macOS chflags uchg",
+  "description": "Lock/unlock notes at OS level using macOS file permissions",
   "author": "gon",
   "authorUrl": "",
   "isDesktopOnly": true
